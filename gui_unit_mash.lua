@@ -134,7 +134,7 @@ end
 local myTeam = spGetMyTeamID()
 local selectedByUs = {} -- unitID -> true, what the last press of the MASH key selected
 local markedTurrets = {} -- unitID -> true, turrets the player made a MASH
-local markedAreas = {} -- unitID -> { x, z, radius }, mobile units the player made a MASH
+local markedAreas = {} -- unitID -> list of { x, z, radius }, mobile units the player made a MASH
 local repeatHintGiven = false
 local visible = false
 local hideIn -- seconds until the circles hide, nil = until the selection changes
@@ -147,27 +147,42 @@ local optionsAdded = false
 -- Wounded units
 --------------------------------------------------------------------------------
 
--- Area-repair target of a unit: x, z, radius. Nil when it has none.
-local function getRepairArea(unitID)
+local function addArea(areas, x, z, radius)
+	for _, area in ipairs(areas) do
+		if area[1] == x and area[2] == z and area[3] == radius then
+			return
+		end
+	end
+	areas[#areas + 1] = { x, z, radius }
+end
+
+-- All area repairs in a unit's queue, as a list of { x, z, radius }. Nil when it has none.
+local function getRepairAreas(unitID)
+	local areas
 	for i = 1, spGetUnitCommandCount(unitID) or 0 do
 		local cmdID, _, _, x, _, z, radius, extra = spGetUnitCurrentCommand(unitID, i)
 		-- 4 parameters = area. The engine's own sub-order for the current target has 1 or 5.
 		if cmdID == CMD_REPAIR and radius and not extra and radius > 0 then
-			return x, z, radius
+			areas = areas or {}
+			addArea(areas, x, z, radius)
 		end
 	end
+	return areas
 end
 
--- The area this mobile unit is a MASH for, also when the game already dropped the order.
-local function getMashArea(unitID)
-	local x, z, radius = getRepairArea(unitID)
-	if x then
-		return x, z, radius
+local function isRepeating(unitID)
+	local states = spGetUnitStates(unitID)
+	return states and states["repeat"]
+end
+
+-- The areas this mobile unit is a MASH for. With Repeat on its queue is the truth. Otherwise the
+-- game drops each area once nothing there needs repair, so the remembered ones count.
+local function getMashAreas(unitID)
+	local marked = markedAreas[unitID]
+	if marked and not isRepeating(unitID) then
+		return marked
 	end
-	local area = markedAreas[unitID]
-	if area then
-		return area[1], area[2], area[3]
-	end
+	return getRepairAreas(unitID) or marked
 end
 
 local function isWounded(unitID)
@@ -186,7 +201,7 @@ local function shouldBePatient(unitID, unitDefID)
 		and not spGetUnitIsBeingBuilt(unitID)
 		and not spGetUnitTransporter(unitID)
 		and not spGetUnitNoSelect(unitID)
-		and not (mobileRepairRange[unitDefID] and getMashArea(unitID)) -- don't pull a MASH off duty
+		and not (mobileRepairRange[unitDefID] and (markedAreas[unitID] or getRepairAreas(unitID))) -- don't pull a MASH off duty
 end
 
 local function collectWounded()
@@ -684,9 +699,11 @@ local function refreshCircles()
 					show("turret" .. unitID, x, z, turret, true)
 				end
 			else
-				local areaX, areaZ, areaRadius = getMashArea(unitID)
-				if areaX then
-					show("area" .. areaX .. ":" .. areaZ .. ":" .. areaRadius, areaX, areaZ, areaRadius, true)
+				local areas = getMashAreas(unitID)
+				if areas then
+					for _, area in ipairs(areas) do
+						show("area" .. table.concat(area, ":"), area[1], area[2], area[3], true)
+					end
 				elseif not selectedByUs[unitID] and not spGetUnitTransporter(unitID) then
 					local viewX, _, viewZ = spGetUnitViewPosition(unitID)
 					show("unit" .. unitID, viewX or x, viewZ or z, mobile, false, unitID)
@@ -832,8 +849,7 @@ end
 -- Marking MASHes. This only watches orders, it never gives any.
 --------------------------------------------------------------------------------
 local function hintAboutRepeat(unitID)
-	local states = spGetUnitStates(unitID)
-	if not repeatHintGiven and states and not states["repeat"] then
+	if not repeatHintGiven and not isRepeating(unitID) then
 		repeatHintGiven = true
 		Spring.Echo("MASH: Repeat is off, so this unit only heals what is close to it. To cover the whole circle, turn Repeat on first, then drag the circle.")
 	end
@@ -857,7 +873,10 @@ function widget:UnitCommand(unitID, unitDefID, unitTeam, cmdID, params, options)
 		if isTurret then
 			markedTurrets[unitID] = true
 		else
-			markedAreas[unitID] = { params[first + 1], params[first + 3], params[first + 4] }
+			-- Shift adds a circle, without it the new circle replaces the others.
+			local areas = queued and markedAreas[unitID] or {}
+			addArea(areas, params[first + 1], params[first + 3], params[first + 4])
+			markedAreas[unitID] = areas
 			hintAboutRepeat(unitID)
 		end
 	elseif isTurret then
@@ -866,7 +885,7 @@ function widget:UnitCommand(unitID, unitDefID, unitTeam, cmdID, params, options)
 		end
 	elseif markedAreas[unitID] and (unmarksMobile[cmdID] or cmdID < 0) then
 		-- Queued behind an area repair that is still running: it stays a MASH.
-		if not (queued and getRepairArea(unitID)) then
+		if not (queued and getRepairAreas(unitID)) then
 			markedAreas[unitID] = nil
 		end
 	end
@@ -1108,8 +1127,10 @@ function widget:GetConfigData()
 		turrets[#turrets + 1] = unitID
 	end
 	local areas = {}
-	for unitID, area in pairs(markedAreas) do
-		areas[#areas + 1] = { unitID, area[1], area[2], area[3] }
+	for unitID, marked in pairs(markedAreas) do
+		for _, area in ipairs(marked) do
+			areas[#areas + 1] = { unitID, area[1], area[2], area[3] }
+		end
 	end
 	return {
 		version = CONFIG_VERSION,
@@ -1147,7 +1168,8 @@ function widget:SetConfigData(data)
 				markedTurrets[unitID] = true
 			end
 			for _, area in ipairs(data.areas or {}) do
-				markedAreas[area[1]] = { area[2], area[3], area[4] }
+				markedAreas[area[1]] = markedAreas[area[1]] or {}
+				addArea(markedAreas[area[1]], area[2], area[3], area[4])
 			end
 		end
 	end
@@ -1180,10 +1202,7 @@ function widget:Initialize()
 	-- Turned on mid-match: pick up area repairs that are already running.
 	for _, unitID in ipairs(spGetTeamUnits(myTeam) or {}) do
 		if mobileRepairRange[spGetUnitDefID(unitID)] and not markedAreas[unitID] then
-			local x, z, radius = getRepairArea(unitID)
-			if x then
-				markedAreas[unitID] = { x, z, radius }
-			end
+			markedAreas[unitID] = getRepairAreas(unitID)
 		end
 	end
 	widgetHandler:AddAction("mash", mashCommand, nil, "t")
